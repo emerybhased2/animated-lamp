@@ -7,6 +7,7 @@ Usage:
     python fetch_mope.py --host s3 sprites/x.png
     python fetch_mope.py --host s3 --no-index -f s3_files.txt
     python fetch_mope.py --sprites            # all animal, item and avatar sprites
+    python fetch_mope.py --sprites --bucket mope-beta   # same, from the beta bucket
     python fetch_mope.py -u https://s3.mope.io/some/file.js
 
 Discovery: downloads each host's index page, extracts src/href/url(...)
@@ -143,7 +144,7 @@ def head_ok(url):
         return False
 
 
-def sprite_urls(out, workers):
+def sprite_urls(out, workers, bucket=None):
     """Work out sprite URLs from the live site's own JS.
 
     - animals:  mope.io/assets/animals/<biome>/<species>/{body,<species>.ui}.webp
@@ -164,6 +165,8 @@ def sprite_urls(out, workers):
 
     m = re.search(r"production:\{[^}]*?s3PublicUrl:`([^`]+)`", js)
     s3 = (m.group(1) if m else HOSTS["s3"] + "/mope-prod").rstrip("/")
+    if bucket:
+        s3 = f"{HOSTS['s3']}/{bucket}"
 
     species = []
     for blk in re.findall(r"function\(e\)\{(?:return )?((?:e\[e\.\w+=\d+\]=`\w+`,?)+)", js):
@@ -223,6 +226,8 @@ def main():
     ap.add_argument("-d", "--depth", type=int, default=1, help="link-follow depth from index pages (0 = no crawling)")
     ap.add_argument("-j", "--workers", type=int, default=8)
     ap.add_argument("--no-index", action="store_true", help="don't fetch index pages; only explicit paths/URLs")
+    ap.add_argument("--bucket", metavar="NAME",
+                    help="with --sprites: s3 bucket to use instead of the one the site uses (e.g. mope-beta)")
     ap.add_argument("--sprites", action="store_true",
                     help="discover and download all animal, item and avatar sprites (implies --no-index)")
     ap.add_argument("--overwrite", action="store_true", help="re-download files that already exist")
@@ -250,7 +255,7 @@ def main():
 
     if a.sprites:
         a.no_index = True
-        start = [u for u in start if not u.endswith("/")] + sprite_urls(a.out, a.workers)
+        start = [u for u in start if not u.endswith("/")] + sprite_urls(a.out, a.workers, a.bucket)
         a.depth = 0
 
     if not start:
