@@ -8,6 +8,7 @@ Usage:
     python fetch_mope.py --host s3 --no-index -f s3_files.txt
     python fetch_mope.py --sprites            # all animal, item and avatar sprites
     python fetch_mope.py --sprites --bucket mope-beta   # same, from the beta bucket
+    python fetch_mope.py --sprites --deep     # exhaustive (slow): every item part, subspecies, foods
     python fetch_mope.py -u https://s3.mope.io/some/file.js
 
 Discovery: downloads each host's index page, extracts src/href/url(...)
@@ -144,22 +145,83 @@ def head_ok(url):
         return False
 
 
-def sprite_urls(out, workers, bucket=None):
+ENUM_RE = re.compile(r"([\w$]+)=function\(e\)\{return ((?:e\[e\.\w+=\d+\]=`\w+`,?)+)")
+SPECIES_RE = re.compile(r"(\w+):[\w$]+\(`\1`,\{")
+
+
+def parse_game_js(texts):
+    """Return (animals, species_enum, parts, food_names, carcass_names).
+
+    animals maps species -> (biome, [subspecies folder names]). Minified names
+    repeat across bundles, so enums are resolved per file.
+    """
+    animals, enums_all = {}, []
+    for txt in texts:
+        enums = {}
+        for var, body in ENUM_RE.findall(txt):
+            enums[var] = re.findall(r"=`(\w+)`", body)
+            enums_all.append(enums[var])
+        ms = list(SPECIES_RE.finditer(txt))
+        for i, m in enumerate(ms):
+            body = txt[m.end(): ms[i + 1].start() if i + 1 < len(ms) else m.end() + 6000]
+            bm = re.search(r"biome:`(\w+)`", body)
+            if not bm:
+                continue
+            em = re.search(r"subspeciesEnum:([\w$]+)", body)
+            subs = [v.lower() for v in enums.get(em.group(1), []) if v != "DEFAULT"] if em else []
+            animals[m.group(1)] = (bm.group(1), subs)
+    species = next((v for v in enums_all if "mouse" in v and "shrimp" in v), [])
+    foods = next((v for v in enums_all if "berry" in v and "mushroom" in v and "water" in v), [])
+    carcass = next((v for v in enums_all if "BIG_FISH" in v and "DEFAULT" in v), [])
+    js = "".join(texts)
+    parts = sorted(set(re.findall(r"Ag\+`(\w+)`", js)) | {"body", "icon"} | {f"dynamic/{i}" for i in range(5)})
+    return animals, species, parts, [f for f in foods if f != "water"], carcass
+
+
+def live_part_urls(animals, parts, foods, carcass):
+    """Candidate extra files on mope.io (it answers 200 + HTML for misses, so
+    these must be downloaded and checked; fetch rejects HTML responses)."""
+    norm = lambda x: x.replace("_", "").lower()
+    # a part named after a species (toucan_head) is only tried on that species
+    def owner(part):
+        best = None
+        for n in animals:
+            if norm(part).startswith(norm(n)) and (best is None or len(n) > len(best)):
+                best = n
+        return best
+    own = {p: owner(p) for p in parts}
+    urls = []
+    for sp, (biome, subs) in sorted(animals.items()):
+        mine = [p for p in parts if own[p] in (None, sp)]
+        for sub in [""] + [x + "/" for x in subs]:
+            urls += [f"{HOSTS['live']}/assets/animals/{biome}/{sp}/{sub}{p}.webp" for p in mine]
+    for f in foods:
+        for sub in ["", "land/", "arctic/", "ocean/", "desert/", "volcano/"]:
+            urls += [f"{HOSTS['live']}/assets/foods/{f}/{sub}{f}.webp",
+                     f"{HOSTS['live']}/assets/foods/{f}/{sub}edible.webp"]
+    urls += [f"{HOSTS['live']}/assets/foods/carcass/{c.lower()}.webp" for c in carcass if c != "DEFAULT"]
+    return urls
+
+
+def sprite_urls(out, workers, bucket=None, deep=False):
     """Work out sprite URLs from the live site's own JS.
 
     - animals:  mope.io/assets/animals/<biome>/<species>/{body,<species>.ui}.webp
     - items:    <s3>/items/<id>/<part>.webp and <species>.ui.webp
     - avatars:  <s3>/avatars/preset/<id>/icon.webp
-    Item part files differ per species, so one representative item per species
-    is probed (HEAD) against every part name seen in the JS, and the hits are
-    applied to all items of that species.
+    Item part files differ per species, so by default one representative item
+    per species is probed (HEAD) against every part name seen in the JS, and
+    the hits are applied to all items of that species.
+
+    deep=True probes every item against every part name (~70k requests) and
+    also tries extra animal parts, subspecies folders and food textures on the
+    live site (~7k downloads).
     """
     print("[sprites] fetching live site JS")
     crawl([HOSTS["live"] + "/"], out, 2, workers, False)
-    js = "".join(
-        open(f, encoding="utf-8", errors="replace").read()
-        for f in glob.glob(os.path.join(out, "mope.io", "**", "*.js"), recursive=True)
-    )
+    texts = [open(f, encoding="utf-8", errors="replace").read()
+             for f in glob.glob(os.path.join(out, "mope.io", "**", "*.js"), recursive=True)]
+    js = "".join(texts)
     if not js:
         sys.exit("no JS found; could not read the live site")
 
@@ -168,20 +230,13 @@ def sprite_urls(out, workers, bucket=None):
     if bucket:
         s3 = f"{HOSTS['s3']}/{bucket}"
 
-    species = []
-    for blk in re.findall(r"function\(e\)\{(?:return )?((?:e\[e\.\w+=\d+\]=`\w+`,?)+)", js):
-        names = re.findall(r"=`(\w+)`", blk)
-        if "mouse" in names and "shrimp" in names:
-            species = names
-            break
-    animals = dict((n, b) for n, b in re.findall(r"(\w+):[\w$]+\(`\1`,\{[^}]*?biome:`(\w+)`", js))
+    animals, species, parts, foods, carcass = parse_game_js(texts)
     if not species or not animals:
         sys.exit("could not parse species/animal config from the JS (site changed?)")
-    species.sort(key=len, reverse=True)
-    parts = sorted(set(re.findall(r"Ag\+`(\w+)`", js)) | {"body", "icon"} | {f"dynamic/{i}" for i in range(5)})
+    species = sorted(species, key=len, reverse=True)
 
     urls = []
-    for name, biome in sorted(animals.items()):
+    for name, (biome, _) in sorted(animals.items()):
         urls += [f"{HOSTS['live']}/assets/animals/{biome}/{name}/body.webp",
                  f"{HOSTS['live']}/assets/animals/{biome}/{name}/{name}.ui.webp"]
 
@@ -192,21 +247,39 @@ def sprite_urls(out, workers, bucket=None):
     urls += [f"{s3}/avatars/preset/{i}/icon.webp" for i in avatars]
 
     def species_of(i):
-        return next((sp for sp in species if i == sp or i.startswith(sp + "_")), None)
+        hit = next((sp for sp in species if i == sp or i.startswith(sp + "_")), None)
+        if hit:
+            return hit
+        ni = i.replace("_", "")  # jelly_fish_classic -> jellyfish
+        return next((sp for sp in species if ni.startswith(sp.replace("_", ""))), None)
+
+    def probe(pairs):
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            res = list(ex.map(lambda c: head_ok(f"{s3}/items/{c[0]}/{c[1]}.webp"), pairs))
+        return [c for c, ok in zip(pairs, res) if ok]
 
     by = {}
     for i in items:
         by.setdefault(species_of(i), []).append(i)
+    if deep:
+        pairs = [(i, p) for i in items for p in parts]
+        print(f"[sprites] {len(animals)} animals, {len(items)} items, {len(avatars)} avatars; "
+              f"deep probe of {len(pairs)} item part files (slow)")
+        found_item = {}
+        for i, p in probe(pairs):
+            found_item.setdefault(i, []).append(p)
+        for i in items:
+            urls += [f"{s3}/items/{i}/{p}.webp" for p in found_item.get(i, [])]
+            urls.append(f"{s3}/items/{i}/{species_of(i) or i}.ui.webp")
+        urls += live_part_urls(animals, parts, foods, carcass)
+        return urls
+
     rep = {sp: v[0] for sp, v in by.items() if sp}
     print(f"[sprites] {len(animals)} animals, {len(items)} items, {len(avatars)} avatars; "
           f"probing {len(rep) * len(parts)} part files")
-    cand = [(sp, p) for sp in rep for p in parts]
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        hits = list(ex.map(lambda c: head_ok(f"{s3}/items/{rep[c[0]]}/{c[1]}.webp"), cand))
     found = {}
-    for (sp, p), good in zip(cand, hits):
-        if good:
-            found.setdefault(sp, []).append(p)
+    for sp, p in probe([(rep[sp], p) for sp in rep for p in parts]):
+        found.setdefault(next(k for k, v in rep.items() if v == sp), []).append(p)
     for i in items:
         sp = species_of(i)
         for p in found.get(sp, ["body"]):
@@ -230,6 +303,9 @@ def main():
                     help="with --sprites: s3 bucket to use instead of the one the site uses (e.g. mope-beta)")
     ap.add_argument("--sprites", action="store_true",
                     help="discover and download all animal, item and avatar sprites (implies --no-index)")
+    ap.add_argument("--deep", action="store_true",
+                    help="with --sprites: probe every item against every part name (~70k requests) and "
+                         "try extra animal parts, subspecies folders and foods on mope.io")
     ap.add_argument("--overwrite", action="store_true", help="re-download files that already exist")
     a = ap.parse_args()
 
@@ -255,7 +331,7 @@ def main():
 
     if a.sprites:
         a.no_index = True
-        start = [u for u in start if not u.endswith("/")] + sprite_urls(a.out, a.workers, a.bucket)
+        start = [u for u in start if not u.endswith("/")] + sprite_urls(a.out, a.workers, a.bucket, a.deep)
         a.depth = 0
 
     if not start:
