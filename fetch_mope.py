@@ -5,6 +5,7 @@ Usage:
     python fetch_mope.py                      # crawl both hosts' index pages
     python fetch_mope.py -o out path/a.png    # also fetch specific paths
     python fetch_mope.py --host s3 sprites/x.png
+    python fetch_mope.py --host s3 --no-index -f s3_files.txt
     python fetch_mope.py -u https://s3.mope.io/some/file.js
 
 Discovery: downloads each host's index page, extracts src/href/url(...)
@@ -129,6 +130,8 @@ def crawl(urls, out, depth, workers, overwrite):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="extra paths to fetch (relative to the chosen host(s))")
+    ap.add_argument("-f", "--file-list", action="append", default=[], metavar="FILE",
+                    help="text file with one path or URL per line (blank lines and # comments ignored; '-' = stdin). Repeatable")
     ap.add_argument("-u", "--url", action="append", default=[], help="full URL to fetch (repeatable)")
     ap.add_argument("--host", choices=["live", "s3", "both"], default="both", help="which host(s) to use (default: both)")
     ap.add_argument("-o", "--out", default="mope_dump", help="output directory (default: mope_dump)")
@@ -138,12 +141,24 @@ def main():
     ap.add_argument("--overwrite", action="store_true", help="re-download files that already exist")
     a = ap.parse_args()
 
+    paths = list(a.paths)
+    for fl in a.file_list:
+        f = sys.stdin if fl == "-" else open(fl, encoding="utf-8")
+        with f:
+            for line in f:
+                line = line.split(" #", 1)[0].strip()
+                if line and not line.startswith("#"):
+                    paths.append(line)
+    full = [p for p in paths if re.match(r"https?://", p)]
+    paths = [p for p in paths if p not in full]
+    a.url += full
+
     bases = [HOSTS[h] for h in (HOSTS if a.host == "both" else [a.host])]
     start = list(a.url)
     for b in bases:
         if not a.no_index:
             start.append(b + "/")
-        for p in a.paths:
+        for p in paths:
             start.append(urllib.parse.urljoin(b + "/", p.lstrip("/")))
 
     if not start:
