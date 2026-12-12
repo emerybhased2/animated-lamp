@@ -108,7 +108,11 @@ def crawl(urls, out, depth, workers, overwrite):
                 data = open(dest, "rb").read()
                 return u, data, "cached", None
             try:
-                data, _ = get(u)
+                data, ctype = get(u)
+                ext = os.path.splitext(urllib.parse.urlparse(u).path)[1].lower()
+                if ctype.lower().startswith("text/html") and ext not in ("", ".html", ".htm"):
+                    # mope.io answers unknown paths with its HTML shell and a 200
+                    raise ValueError("got an HTML page instead of the file (probably missing)")
                 save(out, u, data)
                 return u, data, "ok", None
             except Exception as e:
