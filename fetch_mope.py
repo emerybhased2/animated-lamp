@@ -35,7 +35,7 @@ ASSET_EXT = r"(?:js|css|png|jpg|jpeg|gif|svg|webp|ico|mp3|ogg|wav|json|woff2?|tt
 
 ATTR_RE = re.compile(r"""(?:src|href|data-src)\s*=\s*["']([^"']+)["']""", re.I)
 CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+)["']?\s*\)""", re.I)
-STR_RE = re.compile(r"""["']((?:https?:)?//[^"'\s]+|/?[\w./-]+\.""" + ASSET_EXT + r"""(?:\?[^"'\s]*)?)["']""", re.I)
+STR_RE = re.compile(r"""["'`]((?:https?:)?//[^"'`\s]+|/?[\w./-]+\.""" + ASSET_EXT + r"""(?:\?[^"'`\s]*)?)["'`]""", re.I)
 TEXTUAL = (".html", ".js", ".css", ".json", ".txt")
 
 
